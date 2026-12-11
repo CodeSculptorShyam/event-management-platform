@@ -12,6 +12,7 @@ from flask_jwt_extended import (
     jwt_required,
     get_jwt_identity,
 )
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -117,6 +118,9 @@ class EventRegistration(db.Model):
     attendee_phone = db.Column(
         db.String(20), nullable=True
     )
+    ticket_category = db.Column(
+        db.String(80), nullable=True, default="General Admission"
+    )
 
     status = db.Column(
         db.String(20), nullable=False, default="confirmed"
@@ -174,6 +178,7 @@ def registration_to_dict(registration):
         "attendee_name": registration.attendee_name,
         "attendee_email": registration.attendee_email,
         "attendee_phone": registration.attendee_phone,
+        "ticket_category": registration.ticket_category or "General Admission",
         "status": registration.status,
         "registered_at": (
             registration.registered_at.isoformat()
@@ -413,6 +418,52 @@ def get_my_organization():
     }), 200
 
 
+# -------------------- PUBLIC EVENT PAGES --------------------
+
+@app.route("/api/public/events", methods=["GET"])
+def get_public_events():
+    """List published events for the public attendee-facing page."""
+    events = Event.query.filter_by(
+        status="published"
+    ).order_by(Event.start_date.asc()).all()
+
+    result = []
+    for event in events:
+        confirmed_count = EventRegistration.query.filter_by(
+            event_id=event.id,
+            status="confirmed",
+        ).count()
+        item = event_to_dict(event)
+        item["available_tickets"] = max(event.capacity - confirmed_count, 0)
+        item["ticket_categories"] = ["General Admission", "VIP"]
+        result.append(item)
+
+    return jsonify({"events": result}), 200
+
+
+@app.route("/api/public/events/<int:event_id>", methods=["GET"])
+def get_public_event(event_id):
+    """Return details for one published event without requiring a login."""
+    event = Event.query.filter_by(
+        id=event_id,
+        status="published",
+    ).first()
+
+    if event is None:
+        return jsonify({"error": "Published event not found."}), 404
+
+    confirmed_count = EventRegistration.query.filter_by(
+        event_id=event.id,
+        status="confirmed",
+    ).count()
+
+    result = event_to_dict(event)
+    result["available_tickets"] = max(event.capacity - confirmed_count, 0)
+    result["ticket_categories"] = ["General Admission", "VIP"]
+
+    return jsonify({"event": result}), 200
+
+
 # -------------------- EVENT CRUD --------------------
 
 @app.route("/api/events", methods=["POST"])
@@ -554,6 +605,7 @@ def register_for_event(event_id):
     name = data.get("attendee_name")
     email = data.get("attendee_email")
     phone = data.get("attendee_phone")
+    ticket_category = data.get("ticket_category", "General Admission")
 
     if (
         not isinstance(name, str)
@@ -567,6 +619,12 @@ def register_for_event(event_id):
 
     if phone is not None and not isinstance(phone, str):
         return jsonify({"error": "Phone must be a string."}), 400
+
+    allowed_categories = ("General Admission", "VIP")
+    if ticket_category not in allowed_categories:
+        return jsonify({
+            "error": "Ticket category must be General Admission or VIP."
+        }), 400
 
     email = email.strip().lower()
 
@@ -598,6 +656,7 @@ def register_for_event(event_id):
         attendee_name=name.strip(),
         attendee_email=email,
         attendee_phone=phone.strip() if phone else None,
+        ticket_category=ticket_category,
     )
 
     db.session.add(registration)
@@ -652,6 +711,21 @@ def get_event_registrations(event_id):
 
 with app.app_context():
     db.create_all()
+
+    # db.create_all() does not add columns to existing tables.
+    # Add this new nullable column safely without deleting existing registrations.
+    registration_columns = {
+        column["name"]
+        for column in inspect(db.engine).get_columns("event_registrations")
+    }
+    if "ticket_category" not in registration_columns:
+        with db.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE event_registrations "
+                    "ADD COLUMN ticket_category VARCHAR(80)"
+                )
+            )
 
 
 if __name__ == "__main__":
