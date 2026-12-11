@@ -1,35 +1,35 @@
 
-from datetime import datetime
 import os
-import re
+from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 from flask import Flask, request, jsonify
 from flask_cors import CORS
+from flask_sqlalchemy import SQLAlchemy
 from flask_jwt_extended import (
     JWTManager,
     create_access_token,
     jwt_required,
     get_jwt_identity,
 )
-from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash, check_password_hash
-
 
 load_dotenv()
 
 app = Flask(__name__)
 
-app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL")
+database_url = os.getenv("DATABASE_URL")
+jwt_secret = os.getenv("JWT_SECRET_KEY")
+
+if not database_url or not jwt_secret:
+    raise RuntimeError(
+        "DATABASE_URL and JWT_SECRET_KEY must be set in backend/.env"
+    )
+
+app.config["SQLALCHEMY_DATABASE_URI"] = database_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY")
-
-if not app.config["SQLALCHEMY_DATABASE_URI"]:
-    raise RuntimeError("DATABASE_URL is missing from .env")
-
-if not app.config["JWT_SECRET_KEY"]:
-    raise RuntimeError("JWT_SECRET_KEY is missing from .env")
+app.config["JWT_SECRET_KEY"] = jwt_secret
 
 db = SQLAlchemy(app)
 jwt = JWTManager(app)
@@ -39,24 +39,23 @@ CORS(
     resources={
         r"/api/*": {
             "origins": os.getenv(
-                "FRONTEND_URL", "http://localhost:5173"
+                "FRONTEND_URL",
+                "http://localhost:5173"
             )
         }
     },
 )
 
 
-# --------------------------------------------------
-# DATABASE MODELS
-# --------------------------------------------------
+# -------------------- DATABASE MODELS --------------------
 
 class Organization(db.Model):
     __tablename__ = "organizations"
 
     id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(120), nullable=False)
+    name = db.Column(db.String(150), nullable=False)
     email = db.Column(
-        db.String(255), unique=True, nullable=False, index=True
+        db.String(255), unique=True, nullable=False
     )
     phone = db.Column(db.String(20), nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
@@ -72,7 +71,6 @@ class Event(db.Model):
         db.Integer,
         db.ForeignKey("organizations.id"),
         nullable=False,
-        index=True,
     )
 
     title = db.Column(db.String(200), nullable=False)
@@ -99,43 +97,56 @@ class Event(db.Model):
     )
 
 
-# --------------------------------------------------
-# HELPERS
-# --------------------------------------------------
+class EventRegistration(db.Model):
+    __tablename__ = "event_registrations"
 
-def get_current_organization():
-    """Return the organization identified by the JWT."""
-    identity = get_jwt_identity()
+    id = db.Column(db.Integer, primary_key=True)
 
-    try:
-        organization_id = int(identity)
-    except (TypeError, ValueError):
-        return None
+    event_id = db.Column(
+        db.Integer,
+        db.ForeignKey("events.id"),
+        nullable=False,
+    )
 
-    return db.session.get(Organization, organization_id)
+    attendee_name = db.Column(
+        db.String(150), nullable=False
+    )
+    attendee_email = db.Column(
+        db.String(255), nullable=False
+    )
+    attendee_phone = db.Column(
+        db.String(20), nullable=True
+    )
+
+    status = db.Column(
+        db.String(20), nullable=False, default="confirmed"
+    )
+
+    registered_at = db.Column(
+        db.DateTime(timezone=True),
+        nullable=False,
+        server_default=db.func.now(),
+    )
+
+    __table_args__ = (
+        db.UniqueConstraint(
+            "event_id",
+            "attendee_email",
+            name="uq_event_attendee_email",
+        ),
+    )
 
 
-def parse_datetime(value):
-    """Parse an ISO 8601 date/time string."""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("A valid date and time is required")
+# -------------------- HELPER FUNCTIONS --------------------
 
-    try:
-        parsed = datetime.fromisoformat(
-            value.strip().replace("Z", "+00:00")
-        )
-    except ValueError:
-        raise ValueError(
-            "Use ISO 8601 date/time, e.g. 2027-01-15T10:00:00+05:30"
-        )
-
-    # PostgreSQL stores timezone-aware values when timezone=True.
-    # Treat values without a timezone as UTC.
-    if parsed.tzinfo is None:
-        from datetime import timezone
-        parsed = parsed.replace(tzinfo=timezone.utc)
-
-    return parsed
+def organization_to_dict(organization):
+    return {
+        "id": organization.id,
+        "name": organization.name,
+        "email": organization.email,
+        "phone": organization.phone,
+        "description": organization.description,
+    }
 
 
 def event_to_dict(event):
@@ -156,75 +167,137 @@ def event_to_dict(event):
     }
 
 
+def registration_to_dict(registration):
+    return {
+        "id": registration.id,
+        "event_id": registration.event_id,
+        "attendee_name": registration.attendee_name,
+        "attendee_email": registration.attendee_email,
+        "attendee_phone": registration.attendee_phone,
+        "status": registration.status,
+        "registered_at": (
+            registration.registered_at.isoformat()
+            if registration.registered_at else None
+        ),
+    }
+
+
+def get_current_organization():
+    organization_id = get_jwt_identity()
+
+    return db.session.get(
+        Organization, int(organization_id)
+    )
+
+
+def parse_datetime(value):
+    if not isinstance(value, str):
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(
+                tzinfo=timezone.utc
+            )
+
+        return parsed
+
+    except ValueError:
+        return None
+
+
 def validate_event_data(data, existing_event=None):
-    """Validate event fields for creation and updates."""
-    values = {}
+    if not isinstance(data, dict):
+        return None, "Request body must be a JSON object."
 
-    if "title" in data or existing_event is None:
-        title = data.get("title", "")
+    result = {}
+
+    if existing_event is None or "title" in data:
+        title = data.get(
+            "title",
+            existing_event.title if existing_event else None,
+        )
+
         if not isinstance(title, str) or not title.strip():
-            return None, "Event title is required"
-        if len(title.strip()) > 200:
-            return None, "Event title must be at most 200 characters"
-        values["title"] = title.strip()
+            return None, "A valid title is required."
 
-    for field, max_length in (
-        ("description", None),
-        ("location", 255),
-    ):
-        if field in data or existing_event is None:
-            value = data.get(field)
+        result["title"] = title.strip()
+
+    for field in ("description", "location"):
+        if field in data:
+            value = data[field]
+
             if value is not None and not isinstance(value, str):
-                return None, f"{field} must be text"
-            if field == "location" and value and len(value) > max_length:
-                return None, "Location must be at most 255 characters"
-            values[field] = value.strip() if value else None
+                return None, f"{field} must be a string."
+
+            if field == "location" and value and len(value) > 255:
+                return None, "Location must be 255 characters or fewer."
+
+            result[field] = value
 
     for field in ("start_date", "end_date"):
-        if field in data or existing_event is None:
-            try:
-                values[field] = parse_datetime(data.get(field))
-            except ValueError as exc:
-                return None, str(exc)
+        if field in data:
+            parsed = parse_datetime(data[field])
 
-    if "capacity" in data or existing_event is None:
-        capacity = data.get("capacity")
-        if (
-            isinstance(capacity, bool)
-            or not isinstance(capacity, int)
-            or capacity < 1
-        ):
-            return None, "Capacity must be a positive integer"
-        values["capacity"] = capacity
+            if parsed is None:
+                return None, f"{field} must be a valid ISO date."
 
-    if "status" in data:
-        status = data["status"]
-        if status not in ("draft", "published", "cancelled"):
-            return None, "Status must be draft, published, or cancelled"
-        values["status"] = status
-    elif existing_event is None:
-        values["status"] = "draft"
+            result[field] = parsed
 
-    start_date = values.get(
+    if existing_event is None:
+        if "start_date" not in result:
+            return None, "start_date is required."
+        if "end_date" not in result:
+            return None, "end_date is required."
+
+    start_date = result.get(
         "start_date",
         existing_event.start_date if existing_event else None,
     )
-    end_date = values.get(
+    end_date = result.get(
         "end_date",
         existing_event.end_date if existing_event else None,
     )
 
     if start_date and end_date and end_date <= start_date:
-        return None, "End date must be after start date"
+        return None, "end_date must be after start_date."
 
-    return values, None
+    if existing_event is None or "capacity" in data:
+        capacity = data.get(
+            "capacity",
+            existing_event.capacity if existing_event else None,
+        )
+
+        if (
+            isinstance(capacity, bool)
+            or not isinstance(capacity, int)
+            or capacity < 1
+        ):
+            return None, "Capacity must be a positive integer."
+
+        result["capacity"] = capacity
+
+    if "status" in data or existing_event is None:
+        status = data.get(
+            "status",
+            existing_event.status if existing_event else "draft",
+        )
+
+        if status not in ("draft", "published", "cancelled"):
+            return None, "Status must be draft, published, or cancelled."
+
+        result["status"] = status
+
+    return result, None
 
 
-# --------------------------------------------------
-# HEALTH CHECK
-# --------------------------------------------------
+# -------------------- HEALTH CHECK --------------------
 
-@app.get("/api/health")
+@app.route("/api/health", methods=["GET"])
 def health_check():
     return jsonify({
         "status": "success",
@@ -232,99 +305,79 @@ def health_check():
     }), 200
 
 
-# --------------------------------------------------
-# ORGANIZATION AUTHENTICATION
-# --------------------------------------------------
+# -------------------- ORGANIZATION AUTHENTICATION --------------------
 
-@app.post("/api/auth/register")
-def register():
-    data = request.get_json(silent=True) or {}
+@app.route("/api/auth/register", methods=["POST"])
+def register_organization():
+    data = request.get_json(silent=True)
 
-    name = data.get("name", "")
-    email = data.get("email", "")
-    phone = data.get("phone", "")
-    password = data.get("password", "")
-    description = data.get("description", "")
+    if not isinstance(data, dict):
+        return jsonify({"error": "A JSON body is required."}), 400
+
+    name = data.get("name")
+    email = data.get("email")
+    phone = data.get("phone")
+    password = data.get("password")
 
     if not all(
-        isinstance(value, str)
-        for value in (name, email, phone, password, description)
+        isinstance(value, str) and value.strip()
+        for value in (name, email, phone, password)
     ):
-        return jsonify({"error": "Invalid field types"}), 400
+        return jsonify({
+            "error": "Name, email, phone, and password are required."
+        }), 400
 
-    name = name.strip()
     email = email.strip().lower()
-    phone = phone.strip()
-    description = description.strip()
 
-    if not all([name, email, phone, password]):
-        return jsonify({
-            "error": "Name, email, phone and password are required"
-        }), 400
-
-    if len(name) > 120 or len(email) > 255 or len(phone) > 20:
-        return jsonify({
-            "error": "One or more fields are too long"
-        }), 400
-
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-        return jsonify({"error": "Enter a valid email address"}), 400
+    if "@" not in email:
+        return jsonify({"error": "Enter a valid email address."}), 400
 
     if len(password) < 8:
         return jsonify({
-            "error": "Password must contain at least 8 characters"
+            "error": "Password must be at least 8 characters."
         }), 400
 
-    if Organization.query.filter_by(email=email).first():
-        return jsonify({
-            "error": "An account with this email already exists"
-        }), 409
-
     organization = Organization(
-        name=name,
+        name=name.strip(),
         email=email,
-        phone=phone,
+        phone=phone.strip(),
         password_hash=generate_password_hash(password),
-        description=description or None,
     )
 
+    db.session.add(organization)
+
     try:
-        db.session.add(organization)
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
         return jsonify({
-            "error": "An account with this email already exists"
+            "error": "An organization with this email already exists."
         }), 409
 
     return jsonify({
         "message": "Organization registered successfully",
-        "organization": {
-            "id": organization.id,
-            "name": organization.name,
-            "email": organization.email,
-        },
+        "organization": organization_to_dict(organization),
     }), 201
 
 
-@app.post("/api/auth/login")
-def login():
-    data = request.get_json(silent=True) or {}
+@app.route("/api/auth/login", methods=["POST"])
+def login_organization():
+    data = request.get_json(silent=True)
 
-    email = data.get("email", "")
-    password = data.get("password", "")
+    if not isinstance(data, dict):
+        return jsonify({"error": "A JSON body is required."}), 400
+
+    email = data.get("email")
+    password = data.get("password")
 
     if not isinstance(email, str) or not isinstance(password, str):
-        return jsonify({"error": "Invalid field types"}), 400
-
-    email = email.strip().lower()
-
-    if not email or not password:
         return jsonify({
-            "error": "Email and password are required"
+            "error": "Email and password are required."
         }), 400
 
-    organization = Organization.query.filter_by(email=email).first()
+    organization = Organization.query.filter_by(
+        email=email.strip().lower()
+    ).first()
 
     if (
         organization is None
@@ -332,65 +385,54 @@ def login():
             organization.password_hash, password
         )
     ):
-        return jsonify({"error": "Invalid email or password"}), 401
+        return jsonify({
+            "error": "Invalid email or password"
+        }), 401
 
-    access_token = create_access_token(
+    token = create_access_token(
         identity=str(organization.id)
     )
 
     return jsonify({
         "message": "Login successful",
-        "access_token": access_token,
-        "organization": {
-            "id": organization.id,
-            "name": organization.name,
-            "email": organization.email,
-        },
+        "access_token": token,
+        "organization": organization_to_dict(organization),
     }), 200
 
 
-@app.get("/api/auth/me")
+@app.route("/api/auth/me", methods=["GET"])
 @jwt_required()
-def current_organization():
+def get_my_organization():
     organization = get_current_organization()
 
     if organization is None:
-        return jsonify({"error": "Organization not found"}), 404
+        return jsonify({"error": "Organization not found."}), 404
 
     return jsonify({
-        "id": organization.id,
-        "name": organization.name,
-        "email": organization.email,
-        "phone": organization.phone,
-        "description": organization.description,
+        "organization": organization_to_dict(organization)
     }), 200
 
 
-# --------------------------------------------------
-# EVENT MANAGEMENT
-# All event routes require JWT authentication.
-# Every query is scoped to the logged-in organization.
-# --------------------------------------------------
+# -------------------- EVENT CRUD --------------------
 
-@app.post("/api/events")
+@app.route("/api/events", methods=["POST"])
 @jwt_required()
 def create_event():
     organization = get_current_organization()
 
     if organization is None:
-        return jsonify({"error": "Organization not found"}), 404
+        return jsonify({"error": "Organization not found."}), 404
 
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({"error": "A JSON request body is required"}), 400
+    data, error = validate_event_data(
+        request.get_json(silent=True)
+    )
 
-    values, error = validate_event_data(data)
     if error:
         return jsonify({"error": error}), 400
 
     event = Event(
         organization_id=organization.id,
-        **values,
+        **data,
     )
 
     db.session.add(event)
@@ -402,33 +444,30 @@ def create_event():
     }), 201
 
 
-@app.get("/api/events")
+@app.route("/api/events", methods=["GET"])
 @jwt_required()
-def list_events():
+def get_events():
     organization = get_current_organization()
 
     if organization is None:
-        return jsonify({"error": "Organization not found"}), 404
+        return jsonify({"error": "Organization not found."}), 404
 
-    events = (
-        Event.query
-        .filter_by(organization_id=organization.id)
-        .order_by(Event.created_at.desc())
-        .all()
-    )
+    events = Event.query.filter_by(
+        organization_id=organization.id
+    ).order_by(Event.id.desc()).all()
 
     return jsonify({
         "events": [event_to_dict(event) for event in events]
     }), 200
 
 
-@app.get("/api/events/<int:event_id>")
+@app.route("/api/events/<int:event_id>", methods=["GET"])
 @jwt_required()
 def get_event(event_id):
     organization = get_current_organization()
 
     if organization is None:
-        return jsonify({"error": "Organization not found"}), 404
+        return jsonify({"error": "Organization not found."}), 404
 
     event = Event.query.filter_by(
         id=event_id,
@@ -436,18 +475,18 @@ def get_event(event_id):
     ).first()
 
     if event is None:
-        return jsonify({"error": "Event not found"}), 404
+        return jsonify({"error": "Event not found."}), 404
 
     return jsonify({"event": event_to_dict(event)}), 200
 
 
-@app.put("/api/events/<int:event_id>")
+@app.route("/api/events/<int:event_id>", methods=["PUT"])
 @jwt_required()
 def update_event(event_id):
     organization = get_current_organization()
 
     if organization is None:
-        return jsonify({"error": "Organization not found"}), 404
+        return jsonify({"error": "Organization not found."}), 404
 
     event = Event.query.filter_by(
         id=event_id,
@@ -455,24 +494,17 @@ def update_event(event_id):
     ).first()
 
     if event is None:
-        return jsonify({"error": "Event not found"}), 404
+        return jsonify({"error": "Event not found."}), 404
 
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not data:
-        return jsonify({"error": "A JSON request body is required"}), 400
+    data, error = validate_event_data(
+        request.get_json(silent=True),
+        existing_event=event,
+    )
 
-    allowed_fields = {
-        "title", "description", "location",
-        "start_date", "end_date", "capacity", "status",
-    }
-    if set(data) - allowed_fields:
-        return jsonify({"error": "Request contains unknown fields"}), 400
-
-    values, error = validate_event_data(data, existing_event=event)
     if error:
         return jsonify({"error": error}), 400
 
-    for field, value in values.items():
+    for field, value in data.items():
         setattr(event, field, value)
 
     db.session.commit()
@@ -483,13 +515,13 @@ def update_event(event_id):
     }), 200
 
 
-@app.delete("/api/events/<int:event_id>")
+@app.route("/api/events/<int:event_id>", methods=["DELETE"])
 @jwt_required()
 def delete_event(event_id):
     organization = get_current_organization()
 
     if organization is None:
-        return jsonify({"error": "Organization not found"}), 404
+        return jsonify({"error": "Organization not found."}), 404
 
     event = Event.query.filter_by(
         id=event_id,
@@ -497,24 +529,130 @@ def delete_event(event_id):
     ).first()
 
     if event is None:
-        return jsonify({"error": "Event not found"}), 404
+        return jsonify({"error": "Event not found."}), 404
 
     db.session.delete(event)
     db.session.commit()
 
-    return jsonify({"message": "Event deleted successfully"}), 200
+    return jsonify({
+        "message": "Event deleted successfully"
+    }), 200
 
 
-# --------------------------------------------------
-# CREATE MISSING TABLES FOR LOCAL DEVELOPMENT
-# --------------------------------------------------
+# -------------------- EVENT REGISTRATION --------------------
+
+@app.route(
+    "/api/events/<int:event_id>/registrations",
+    methods=["POST"],
+)
+def register_for_event(event_id):
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "A JSON body is required."}), 400
+
+    name = data.get("attendee_name")
+    email = data.get("attendee_email")
+    phone = data.get("attendee_phone")
+
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or not isinstance(email, str)
+        or not email.strip()
+    ):
+        return jsonify({
+            "error": "Attendee name and email are required."
+        }), 400
+
+    if phone is not None and not isinstance(phone, str):
+        return jsonify({"error": "Phone must be a string."}), 400
+
+    email = email.strip().lower()
+
+    if "@" not in email:
+        return jsonify({"error": "Enter a valid email address."}), 400
+
+    event = db.session.get(Event, event_id)
+
+    if event is None:
+        return jsonify({"error": "Event not found."}), 404
+
+    if event.status != "published":
+        return jsonify({
+            "error": "Registration is available only for published events."
+        }), 400
+
+    registration_count = EventRegistration.query.filter_by(
+        event_id=event.id,
+        status="confirmed",
+    ).count()
+
+    if registration_count >= event.capacity:
+        return jsonify({
+            "error": "This event has reached its capacity."
+        }), 409
+
+    registration = EventRegistration(
+        event_id=event.id,
+        attendee_name=name.strip(),
+        attendee_email=email,
+        attendee_phone=phone.strip() if phone else None,
+    )
+
+    db.session.add(registration)
+
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({
+            "error": "This email is already registered for this event."
+        }), 409
+
+    return jsonify({
+        "message": "Registration successful",
+        "registration": registration_to_dict(registration),
+    }), 201
+
+
+@app.route(
+    "/api/events/<int:event_id>/registrations",
+    methods=["GET"],
+)
+@jwt_required()
+def get_event_registrations(event_id):
+    organization = get_current_organization()
+
+    if organization is None:
+        return jsonify({"error": "Organization not found."}), 404
+
+    event = Event.query.filter_by(
+        id=event_id,
+        organization_id=organization.id,
+    ).first()
+
+    if event is None:
+        return jsonify({"error": "Event not found."}), 404
+
+    registrations = EventRegistration.query.filter_by(
+        event_id=event.id
+    ).order_by(EventRegistration.id.desc()).all()
+
+    return jsonify({
+        "event_id": event.id,
+        "registrations": [
+            registration_to_dict(item)
+            for item in registrations
+        ],
+    }), 200
+
+
+# -------------------- START APPLICATION --------------------
 
 with app.app_context():
     db.create_all()
 
 
 if __name__ == "__main__":
-    app.run(
-        debug=os.getenv("FLASK_DEBUG") == "1",
-        port=5000,
-    )
+    app.run(debug=os.getenv("FLASK_DEBUG", "0") == "1")
